@@ -1,0 +1,14 @@
+{
+  "name": "levi2ki-ai-marketplace",
+  "owner": {
+    "name": "levi2ki"
+  },
+  "description": "Plugins and skills for AI harnesses: status lines, utilities, mods.",
+  "plugins": [
+    {
+      "name": "model-statusline",
+      "source": "./plugins/model-statusline",
+      "description": "Status line for Claude Code: the selected OpenCode model, its real context window and fill, and the live effort level."
+    }
+  ]
+}

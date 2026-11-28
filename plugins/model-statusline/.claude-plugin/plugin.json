@@ -1,0 +1,9 @@
+{
+  "name": "model-statusline",
+  "version": "0.1.0",
+  "description": "Status line for Claude Code: the selected OpenCode model, its real context window and fill, the live effort level and the levels the model takes.",
+  "author": {
+    "name": "levi2ki"
+  },
+  "license": "MIT"
+}
