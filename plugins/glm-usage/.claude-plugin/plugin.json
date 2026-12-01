@@ -1,0 +1,39 @@
+{
+  "name": "glm-usage",
+  "version": "0.1.0",
+  "description": "Z.ai GLM Coding Plan monitor: quota band above the prompt, a pane with per-model tokens and credits, subscription and resets.",
+  "license": "MIT",
+  "userConfig": {
+    "apiKey": {
+      "type": "string",
+      "title": "API key (plain text)",
+      "description": "GLM Coding Plan key; prefer authCommand or apiKeyEnv"
+    },
+    "apiKeyEnv": {
+      "type": "string",
+      "title": "Env variable holding the key",
+      "description": "Variable name (e.g. GLM_API_KEY); takes priority over apiKey"
+    },
+    "authCommand": {
+      "type": "string",
+      "title": "Command printing the key",
+      "description": "Bash command writing the key to stdout (op read, security find-generic-password); highest priority"
+    },
+    "baseUrl": {
+      "type": "string",
+      "title": "API base URL",
+      "default": "https://api.z.ai",
+      "description": "Z.ai console API base"
+    },
+    "refreshMinutes": {
+      "type": "string",
+      "title": "Refresh interval (min)",
+      "default": "5",
+      "description": "Auto-refresh period in minutes"
+    }
+  },
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "levi2ki"
+  }
+}

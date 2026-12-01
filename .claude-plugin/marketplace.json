@@ -9,6 +9,11 @@
       "name": "model-statusline",
       "source": "./plugins/model-statusline",
       "description": "Status line for Claude Code: the selected OpenCode model, its real context window and fill, and the live effort level."
+    },
+    {
+      "name": "glm-usage",
+      "source": "./plugins/glm-usage",
+      "description": "Z.ai GLM Coding Plan monitor: quota band above the prompt, a pane with per-model tokens and credits, subscription and resets."
     }
   ]
 }
