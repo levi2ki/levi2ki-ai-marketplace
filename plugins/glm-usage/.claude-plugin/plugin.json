@@ -6,8 +6,9 @@
   "userConfig": {
     "apiKey": {
       "type": "string",
-      "title": "API key (plain text)",
-      "description": "GLM Coding Plan key; prefer authCommand or apiKeyEnv"
+      "title": "API key (secure storage)",
+      "description": "GLM Coding Plan key; masked and kept in Keychain/credentials storage, not settings.json. Prefer authCommand or apiKeyEnv",
+      "sensitive": true
     },
     "apiKeyEnv": {
       "type": "string",

@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type {
   GlmDailyPoint,
@@ -73,6 +73,11 @@ const fmtTokens = (n: number): string => {
   return n.toLocaleString('en-US')
 }
 
+// A muted amber instead of ANSI yellow, which reads as neon on a dark terminal.
+const AMBER = '#b58900'
+const quotaColor = (p: number): string =>
+  p >= 80 ? 'red' : p >= 50 ? AMBER : 'green'
+
 // unit: 3 — 5-hour window, 6 — weekly
 function parseWindow(raw: unknown): GlmQuotaWindow | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined
@@ -102,80 +107,146 @@ async function fetchJson(
   return JSON.parse(res.text) as Record<string, unknown>
 }
 
-async function refresh($: EngineInterface, options: Options) {
+const setError = async ($: EngineInterface, err: unknown) => {
+  await update($, snapshot, s => ({
+    ...s,
+    error: err instanceof Error ? err.message : String(err),
+  }))
+}
+
+// Resolves the key and the base URL once per refresh; reports why it could not.
+async function prepare(
+  $: EngineInterface,
+  options: Options,
+): Promise<{ apiKey: string; base: string } | undefined> {
   let apiKey: string | undefined
   try {
     apiKey = await resolveApiKey($, options)
   } catch (err) {
-    await update($, snapshot, s => ({
-      ...s,
-      error: err instanceof Error ? err.message : String(err),
-    }))
-    return
+    await setError($, err)
+    return undefined
   }
   if (!apiKey) {
-    await update($, snapshot, s => ({
-      ...s,
-      error:
-        'No API key found: set authCommand or apiKeyEnv in /config → glm-usage (or apiKey directly)',
-    }))
-    return
+    await setError(
+      $,
+      'No API key found: set authCommand or apiKeyEnv in /config → glm-usage (or apiKey directly)',
+    )
+    return undefined
   }
-  const base = (options.baseUrl ?? 'https://api.z.ai').replace(/\/+$/, '')
+  return { apiKey, base: (options.baseUrl ?? 'https://api.z.ai').replace(/\/+$/, '') }
+}
+
+// Quota limits: unit 3 — the 5-hour window, unit 6 — the weekly one.
+async function fetchLimits(
+  $: EngineInterface,
+  base: string,
+  apiKey: string,
+): Promise<Pick<GlmSnapshot, 'plan' | 'fiveHour' | 'weekly'>> {
+  const limit = await fetchJson($, base, apiKey, '/api/monitor/usage/quota/limit')
+  const limitData = (limit.data ?? limit) as Record<string, unknown>
+  const limits = Array.isArray(limitData.limits) ? limitData.limits : []
+  const byUnit = (unit: number) =>
+    limits.find(
+      l =>
+        typeof l === 'object' &&
+        l !== null &&
+        (l as Record<string, unknown>).unit === unit,
+    )
+  return {
+    plan: str(limitData.level),
+    fiveHour: parseWindow(byUnit(3)),
+    weekly: parseWindow(byUnit(6)),
+  }
+}
+
+// At the end of a turn: the two quota windows only, merged into the same store.
+async function refreshLimitsOnce($: EngineInterface, options: Options) {
+  beginSpin($)
+  try {
+    const ready = await prepare($, options)
+    if (ready === undefined) return
+    try {
+      const limits = await fetchLimits($, ready.base, ready.apiKey)
+      await update($, snapshot, s => {
+        const next: GlmSnapshot = { ...s, fetchedAt: new Date().toISOString() }
+        // A window the response did not carry stays as it was, not undefined.
+        if (limits.plan !== undefined) next.plan = limits.plan
+        if (limits.fiveHour !== undefined) next.fiveHour = limits.fiveHour
+        if (limits.weekly !== undefined) next.weekly = limits.weekly
+        delete next.error
+        return next
+      })
+    } catch (err) {
+      await setError($, err)
+    }
+  } finally {
+    endSpin($)
+  }
+}
+
+// On the timer, the command and Refresh: every figure the pane shows.
+async function refreshAllOnce($: EngineInterface, options: Options) {
+  beginSpin($)
+  try {
+    await refreshAllBody($, options)
+  } finally {
+    endSpin($)
+  }
+}
+
+async function refreshAllBody($: EngineInterface, options: Options) {
+  const ready = await prepare($, options)
+  if (ready === undefined) return
+  const { apiKey, base } = ready
+  const prev = await read($, snapshot)
   const fmt = (d: Date) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
       d.getDate(),
     ).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(
       d.getMinutes(),
     ).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
-  // Subscription and manual resets rarely change: fetched once per session
+  // Subscription and manual resets rarely change: fetched once, then kept in the
+  // snapshot; a failed fetch is retried on the next refresh.
   let statics: Partial<GlmSnapshot> = {}
-  try {
-    const subRes = await fetchJson($, base, apiKey, '/api/biz/subscription/list')
-    const subs = Array.isArray(subRes.data) ? subRes.data : []
-    const sub = (subs[0] ?? {}) as Record<string, unknown>
-    const valid = str(sub.valid) ?? ''
-    const dates = valid.match(/\d{4}-\d{2}-\d{2}/g)
-    const subscription: GlmSubscription = {
-      product: str(sub.productName),
-      validUntil: dates?.[1],
-      autoRenew: sub.autoRenew === 1,
-      actualPrice: num(sub.actualPrice),
-      renewPrice: num(sub.renewPrice),
+  if (!prev.subscription || !prev.resets) {
+    try {
+      const subRes = await fetchJson($, base, apiKey, '/api/biz/subscription/list')
+      const subs = Array.isArray(subRes.data) ? subRes.data : []
+      const sub = (subs[0] ?? {}) as Record<string, unknown>
+      const valid = str(sub.valid) ?? ''
+      const dates = valid.match(/\d{4}-\d{2}-\d{2}/g)
+      const subscription: GlmSubscription = {
+        product: str(sub.productName),
+        validUntil: dates?.[1],
+        autoRenew: sub.autoRenew === 1,
+        actualPrice: num(sub.actualPrice),
+        renewPrice: num(sub.renewPrice),
+      }
+      const resetRes = await fetchJson(
+        $,
+        base,
+        apiKey,
+        '/api/biz/customer-package-reset/list?targetType=PERSONAL',
+      )
+      const resetData = (resetRes.data ?? resetRes) as Record<string, unknown>
+      const resets: GlmResets = {
+        fiveHourCount: Array.isArray(resetData.fiveHourResets)
+          ? resetData.fiveHourResets.length
+          : 0,
+        weekCount: Array.isArray(resetData.weekResets)
+          ? resetData.weekResets.length
+          : 0,
+        lastFiveHour: str(resetData.lastFiveHourResetTime),
+        lastWeek: str(resetData.lastWeekResetTime),
+      }
+      statics = { subscription, resets }
+    } catch {
+      // non-critical: quotas matter more
     }
-    const resetRes = await fetchJson(
-      $,
-      base,
-      apiKey,
-      '/api/biz/customer-package-reset/list?targetType=PERSONAL',
-    )
-    const resetData = (resetRes.data ?? resetRes) as Record<string, unknown>
-    const resets: GlmResets = {
-      fiveHourCount: Array.isArray(resetData.fiveHourResets)
-        ? resetData.fiveHourResets.length
-        : 0,
-      weekCount: Array.isArray(resetData.weekResets)
-        ? resetData.weekResets.length
-        : 0,
-      lastFiveHour: str(resetData.lastFiveHourResetTime),
-      lastWeek: str(resetData.lastWeekResetTime),
-    }
-    statics = { subscription, resets }
-  } catch {
-    // non-critical: quotas matter more
   }
 
   try {
-    const limit = await fetchJson($, base, apiKey, '/api/monitor/usage/quota/limit')
-    const limitData = (limit.data ?? limit) as Record<string, unknown>
-    const limits = Array.isArray(limitData.limits) ? limitData.limits : []
-    const byUnit = (unit: number) =>
-      limits.find(
-        l =>
-          typeof l === 'object' &&
-          l !== null &&
-          (l as Record<string, unknown>).unit === unit,
-      )
+    const limits = await fetchLimits($, base, apiKey)
     const usageRes = await fetchJson(
       $,
       base,
@@ -236,11 +307,8 @@ async function refresh($: EngineInterface, options: Options) {
           : null,
       )
       .filter((m): m is GlmModelUsage => m !== null)
-    const prev = await read($, snapshot)
     const snap: GlmSnapshot = {
-      plan: str(limitData.level),
-      fiveHour: parseWindow(byUnit(3)),
-      weekly: parseWindow(byUnit(6)),
+      ...limits,
       totalCalls: num(totals.totalModelCallCount),
       totalTokens: num(totals.totalTokensUsage),
       models,
@@ -260,6 +328,57 @@ async function refresh($: EngineInterface, options: Options) {
   }
 }
 
+// A refresh in flight spins the pane. There is no Spinner element to draw: the
+// frames ride `ui.render` redraws a clock asks for, as the API's animation
+// examples do.
+const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+let busy = 0
+let frame = 0
+let spinner: Timer | undefined
+
+function beginSpin($: EngineInterface) {
+  busy += 1
+  if (spinner !== undefined) return
+  spinner = $.clock.every(110, () => {
+    frame = (frame + 1) % SPIN.length
+    $.ui.invalidate('ui.render')
+  })
+}
+
+function endSpin($: EngineInterface) {
+  busy = Math.max(0, busy - 1)
+  if (busy > 0) return
+  spinner?.cancel()
+  spinner = undefined
+  frame = 0
+  $.ui.invalidate('ui.render')
+}
+
+// A turn completing and the timer can land together: one fetch in flight, the
+// rest share it. A full refresh covers the limits too, so a limits-only request
+// rides on it instead of starting another.
+let allInFlight: Promise<void> | undefined
+let limitsInFlight: Promise<void> | undefined
+
+function refreshAll($: EngineInterface, options: Options): Promise<void> {
+  if (allInFlight !== undefined) return allInFlight
+  const run = refreshAllOnce($, options).finally(() => {
+    if (allInFlight === run) allInFlight = undefined
+  })
+  allInFlight = run
+  return run
+}
+
+function refreshLimits($: EngineInterface, options: Options): Promise<void> {
+  if (allInFlight !== undefined) return allInFlight
+  if (limitsInFlight !== undefined) return limitsInFlight
+  const run = refreshLimitsOnce($, options).finally(() => {
+    if (limitsInFlight === run) limitsInFlight = undefined
+  })
+  limitsInFlight = run
+  return run
+}
+
 export const register: Register = (on, options) => {
   const opts = options as Options
 
@@ -272,19 +391,19 @@ export const register: Register = (on, options) => {
     })
     const minutes = Number(opts.refreshMinutes ?? '5')
     if (Number.isFinite(minutes) && minutes > 0) {
-      $.clock.every(minutes * 60_000, () => void refresh($, opts))
+      $.clock.every(minutes * 60_000, () => void refreshAll($, opts))
     }
     return next(e)
   })
 
   on('command.run', { command: 'glm-usage' }, async $ => {
     await $.ui.open({ id: PANE, title: 'GLM Coding Plan usage' })
-    void refresh($, opts)
+    void refreshAll($, opts)
     return { text: 'GLM usage pane opened.' }
   })
 
   on('turn.complete', ($, e, next) => {
-    void refresh($, opts)
+    void refreshLimits($, opts)
     return next(e)
   })
 
@@ -294,8 +413,6 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     const { Box, Text } = $.ui.resolve(e)
-    const quotaColor = (p: number): string =>
-      p >= 80 ? 'red' : p >= 50 ? 'yellow' : 'green'
     const quota = (label: string, q: GlmQuotaWindow | undefined) =>
       q === undefined ? null : (
         <Text color={quotaColor(q.usedPercent)}>
@@ -337,7 +454,7 @@ export const register: Register = (on, options) => {
           {Array.from({ length: 20 }, (_, i) => (
             <Text
               key={String(i)}
-              color={i < Math.round(w.usedPercent / 5) ? 'yellow' : 'gray'}
+              color={i < Math.round(w.usedPercent / 5) ? quotaColor(w.usedPercent) : 'gray'}
             >
               █
             </Text>
@@ -360,7 +477,12 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column">
           <Text color="red">{s.error}</Text>
-          <Button onPress={() => void refresh($, opts)}>Refresh</Button>
+          {busy > 0 && (
+            <Text color={AMBER}>
+              {SPIN[frame]} refreshing…
+            </Text>
+          )}
+          <Button onPress={() => void refreshAll($, opts)}>Refresh</Button>
         </Box>
       )
     }
@@ -455,18 +577,24 @@ export const register: Register = (on, options) => {
         )}
         <Text> </Text>
         {s.error && <Text color="red">{s.error}</Text>}
-        <Text dimColor>
-          updated:{' '}
-          {s.fetchedAt
-            ? new Date(s.fetchedAt).toLocaleTimeString('en-GB', {
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-                hour12: false,
-              })
-            : '—'}
-        </Text>
-        <Button onPress={() => void refresh($, opts)}>Refresh</Button>
+        {busy > 0 ? (
+          <Text color={AMBER}>
+            {SPIN[frame]} refreshing…
+          </Text>
+        ) : (
+          <Text dimColor>
+            updated:{' '}
+            {s.fetchedAt
+              ? new Date(s.fetchedAt).toLocaleTimeString('en-GB', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                  hour12: false,
+                })
+              : '—'}
+          </Text>
+        )}
+        <Button onPress={() => void refreshAll($, opts)}>Refresh</Button>
       </Box>
     )
   })
